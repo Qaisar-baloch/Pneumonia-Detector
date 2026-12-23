@@ -1,6 +1,10 @@
 """PneumoScan — clinical Streamlit workstation.
 Educational / portfolio project only. Not a medical device.
 """
+import csv
+import threading
+from html import escape
+from evaluation import check_score, evaluate, polarity
 import hashlib
 import io
 import os
@@ -17,7 +21,7 @@ MODEL_PATH = os.environ.get("MODEL_PATH", os.path.join(APP_DIR, "models", "pneum
 IMG_SIZE = 224
 IMAGENET_MEAN = [0.485, 0.456, 0.406]
 IMAGENET_STD = [0.229, 0.224, 0.225]
-PNEUMONIA_THRESHOLD = float(os.environ.get("PNEUMONIA_THRESHOLD", "0.85"))
+PNEUMONIA_THRESHOLD = check_score(os.environ.get("PNEUMONIA_THRESHOLD", "0.85"))
 HF_MODEL_REPO_ID = os.environ.get("HF_MODEL_REPO_ID")
 HF_MODEL_FILENAME = os.environ.get("HF_MODEL_FILENAME", "pneumonia_resnet18.pt")
 device = torch.device("cpu")
@@ -51,7 +55,9 @@ def build_model():
 
 
 class GradCAM:
-    def __init__(self, model, target_layer):
+    def __init__(self, model, target_layer, sign):
+        self.sign = sign
+        self.lock = threading.Lock()
         self.model = model
         self.gradients = None
         self.activations = None
@@ -65,9 +71,17 @@ class GradCAM:
         self.gradients = grad_outputs[0].detach()
 
     def generate(self, tensor):
+        # Streamlit shares cached hooks across sessions.
+        with self.lock:
+            try:
+                return self._generate(tensor)
+            finally:
+                self.gradients = self.activations = None
+
+    def _generate(self, tensor):
         self.model.zero_grad(set_to_none=True)
         with torch.enable_grad():
-            output = self.model(tensor)
+            output = self.sign * self.model(tensor)
             output.backward(torch.ones_like(output))
         if self.gradients is None or self.activations is None:
             raise RuntimeError("Grad-CAM could not collect model activations.")
@@ -102,13 +116,13 @@ def load_model():
     if error:
         return None, None, None, error
     try:
-        checkpoint = torch.load(MODEL_PATH, map_location=device)
+        checkpoint = torch.load(MODEL_PATH, map_location=device, weights_only=True)
         model = build_model()
         model.load_state_dict(checkpoint["model_state_dict"])
         model.to(device).eval()
-        class_to_idx = checkpoint.get("class_to_idx", {"NORMAL": 0, "PNEUMONIA": 1})
+        class_to_idx = checkpoint["class_to_idx"]
         idx_to_class = {int(v): str(k) for k, v in class_to_idx.items()}
-        gradcam = GradCAM(model, model.layer4)
+        gradcam = GradCAM(model, model.layer4, polarity(class_to_idx))
         return model, gradcam, idx_to_class, None
     except Exception as exc:
         return None, None, None, f"Failed to load model: {exc}"
@@ -172,6 +186,23 @@ st.markdown(f"""
 <div class="ps-top"><div class="ps-brand"><span class="ps-mark"></span><span class="ps-name">PneumoScan</span><span class="ps-sub">AI-Assisted Chest X-Ray Analysis</span></div><div class="ps-status"><span class="ps-dot" style="background:{status_color}"></span>{'model ready' if model_ready else 'model unavailable'}</div></div>
 """, unsafe_allow_html=True)
 
+st.warning("Educational model only. Use de-identified examples. Do not use for clinical decisions.")
+with st.expander("Evaluation lab · test a threshold without running the network"):
+    st.caption("Upload held-out labels and pneumonia scores only. CSV header: label,score. Labels: NORMAL or PNEUMONIA.")
+    batch = st.file_uploader("Evaluation CSV", type=["csv"])
+    threshold = st.slider("Sandbox threshold", 0.0, 1.0, PNEUMONIA_THRESHOLD, .01)
+    if batch is not None:
+        try:
+            if batch.size > 2_000_000:
+                raise ValueError()
+            metrics = evaluate(csv.DictReader(io.StringIO(batch.getvalue().decode("utf-8-sig"))), threshold)
+            for column, key in zip(st.columns(3), ["Sensitivity", "Specificity", "Precision"]):
+                value = metrics[key]
+                column.metric(key, "N/A" if value is None else f"{value:.1%}")
+            st.table([{k: metrics[k] for k in ("TP", "TN", "FP", "FN")}])
+        except (ValueError, KeyError, TypeError, AttributeError, csv.Error):
+            st.error("Check the two columns, labels and scores (0–1). Maximum size 2 MB.")
+
 if not model_ready:
     st.error(model_status)
     st.stop()
@@ -183,14 +214,20 @@ with left:
     uploaded = st.file_uploader("Upload a chest X-ray", type=["png", "jpg", "jpeg"], label_visibility="collapsed")
 
     if uploaded is None:
+        st.session_state.analysis = st.session_state.uploaded_hash = None
         st.markdown('<div class="ps-viewer"><div class="ps-empty"><div class="ps-empty-icon">🫁</div><div class="ps-empty-title">Drop a chest X-ray here, or use the uploader above</div><div class="ps-empty-sub">JPG / PNG · technical quality check before analysis</div></div></div>', unsafe_allow_html=True)
     else:
         raw = uploaded.getvalue()
         file_hash = hashlib.sha256(raw).hexdigest()
         try:
-            image = Image.open(io.BytesIO(raw)).convert("RGB")
+            if len(raw) > 10_000_000:
+                raise ValueError()
+            with Image.open(io.BytesIO(raw), formats=["PNG", "JPEG"]) as source:
+                if source.width * source.height > 16_000_000:
+                    raise ValueError()
+                image = source.convert("RGB")
         except Exception:
-            st.error("The uploaded file could not be read as an image.")
+            st.error("The uploaded file must be a valid JPEG or PNG up to 10 MB and 16 megapixels.")
             st.stop()
 
         if st.session_state.uploaded_hash != file_hash:
@@ -198,7 +235,7 @@ with left:
             st.session_state.uploaded_hash = file_hash
 
         w, h, issues = quality_check(image)
-        st.markdown(f'<div class="ps-meta">STUDY FILE · {uploaded.name}<br>IMAGE · {w} × {h} px · RGB</div>', unsafe_allow_html=True)
+        st.markdown(f'<div class="ps-meta">STUDY FILE · {escape(uploaded.name)}<br>IMAGE · {w} × {h} px · RGB</div>', unsafe_allow_html=True)
         if issues: st.warning("Technical image-quality check: " + "; ".join(issues) + ".")
         else: st.markdown('<div class="ps-meta" style="color:#55c2b4">✓ Basic technical image checks passed</div>', unsafe_allow_html=True)
 
@@ -212,10 +249,10 @@ with left:
                     try:
                         cam, prob = gradcam.generate(tensor)
                         base, overlay, cam_resized = make_overlay(image, cam)
-                        pred_idx = 1 if prob >= PNEUMONIA_THRESHOLD else 0
-                        pred_label = idx_to_class.get(pred_idx, "PNEUMONIA" if pred_idx == 1 else "NORMAL")
-                        confidence = prob if pred_idx == 1 else 1 - prob
-                        st.session_state.analysis = {"prob": prob, "confidence": confidence, "prediction": pred_label, "base": base, "overlay": overlay, "focus": quadrant_focus(cam_resized)}
+                        check_score(prob)
+                        pred_label = "PNEUMONIA" if prob >= PNEUMONIA_THRESHOLD else "NORMAL"
+                        confidence = prob if pred_label == "PNEUMONIA" else 1 - prob
+                        st.session_state.analysis = {"prob": prob, "confidence": confidence, "prediction": pred_label, "base": base, "overlay": overlay, "focus": quadrant_focus(cam_resized) if cam.max() > 0 else "No signal"}
                         status.update(label="Analysis complete", state="complete", expanded=False)
                         st.rerun()
                     except Exception as exc:
@@ -224,10 +261,13 @@ with left:
         else:
             a = st.session_state.analysis
             original, explanation = st.tabs(["Original", "AI Attention / Grad-CAM"])
-            with original: st.image(a["base"], use_container_width=True, caption="Original uploaded image")
-            with explanation: st.image(a["overlay"], use_container_width=True, caption="Grad-CAM overlay — regions that influenced the model output")
+            with original: st.image(a["base"], use_container_width=True, caption="Resized input · 224 × 224")
+            with explanation:
+                opacity = st.slider("Overlay strength (%)", 0, 100, 80)
+                st.image(Image.blend(a["base"], a["overlay"], opacity / 100),
+                         use_container_width=True, caption="Grad-CAM for the pneumonia score")
             st.caption("Grad-CAM is an explainability aid, not a clinically validated lesion-localization method.")
-            if st.button("Load a different image"):
+            if st.button("Clear analysis"):
                 st.session_state.analysis = None
                 st.session_state.uploaded_hash = None
                 st.rerun()
@@ -246,12 +286,13 @@ with right:
         st.markdown(f"""
 <div class="ps-panel ps-readout">
 <div class="ps-kicker">Model assessment</div><div class="ps-verdict {cls}">{a['prediction']}</div>
-<div class="ps-kicker">Pneumonia model probability</div><div class="ps-gauge"><div class="ps-marker" style="left:calc({marker}% - 1px)"></div></div>
-<div class="ps-gauge-labels"><span>LOWER</span><span>{prob_pct:.1f}% model probability</span><span>HIGHER</span></div>
-<div class="ps-grid"><div class="ps-stat"><div class="ps-stat-label">Model confidence</div><div class="ps-stat-value">{conf_pct:.1f}%</div></div><div class="ps-stat"><div class="ps-stat-label">Decision threshold</div><div class="ps-stat-value">{PNEUMONIA_THRESHOLD:.2f}</div></div><div class="ps-stat"><div class="ps-stat-label">Grad-CAM focus</div><div class="ps-stat-value">{a['focus']}</div></div><div class="ps-stat"><div class="ps-stat-label">Model</div><div class="ps-stat-value">ResNet18</div></div></div>
+<div class="ps-kicker">Pneumonia score</div><div class="ps-gauge"><div class="ps-marker" style="left:calc({marker}% - 1px)"></div></div>
+<div class="ps-gauge-labels"><span>LOWER</span><span>{prob_pct:.1f}% model score</span><span>HIGHER</span></div>
+<div class="ps-grid"><div class="ps-stat"><div class="ps-stat-label">Selected class score</div><div class="ps-stat-value">{conf_pct:.1f}%</div></div><div class="ps-stat"><div class="ps-stat-label">Decision threshold</div><div class="ps-stat-value">{PNEUMONIA_THRESHOLD:.2f}</div></div><div class="ps-stat"><div class="ps-stat-label">Grad-CAM focus</div><div class="ps-stat-value">{a['focus']}</div></div><div class="ps-stat"><div class="ps-stat-label">Model</div><div class="ps-stat-value">ResNet18</div></div></div>
 <div class="ps-divider"></div><div class="ps-kicker">AI interpretation</div><div class="ps-note">The output is a <strong>machine-learning prediction</strong>, not a clinical diagnosis. Review the original radiograph, AI attention map, and relevant clinical information before drawing conclusions.</div>
 <div class="ps-safety"><strong>Clinical decision-support notice.</strong> PneumoScan is an educational/portfolio AI project and is not validated for clinical use. Do not use it as a standalone diagnosis or treatment decision. Consult a qualified healthcare professional.</div>
 </div>
 """, unsafe_allow_html=True)
 
 st.markdown('<div class="ps-meta" style="text-align:center;border-top:1px solid #2b3841;padding-top:16px;margin-top:24px">PNEUMOSCAN · EDUCATIONAL / PORTFOLIO PROJECT · NOT A DIAGNOSTIC DEVICE</div>', unsafe_allow_html=True)
+
