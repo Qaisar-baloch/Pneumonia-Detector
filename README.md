@@ -1,5 +1,12 @@
 # PneumoScan — Pneumonia Detection from Chest X-Rays
 
+## Inspect Grad-CAM and evaluate classifier thresholds
+
+Open the Streamlit evaluation lab with a de-identified CSV containing `label,score` and rows such as `NORMAL,0.12` and `PNEUMONIA,0.91`. Adjust the sandbox threshold to see confusion counts, sensitivity, specificity and precision without changing inference settings. Missing denominators show N/A. These are metrics for your supplied rows only. For inference the checkpoint must include `class_to_idx` for NORMAL and PNEUMONIA. The overlay always targets the pneumonia logit. Shared hooks are serialized and cleared after each request. Educational use only.
+
+From `app/` run `python -m unittest test_evaluation`. Three utility tests passed. Streamlit compiled, but live inference, Grad-CAM and compatibility with the external checkpoint remain unverified. Legacy Flask is unchanged.
+
+
 A chest X-ray classification application with image-quality checks, Grad-CAM visual explanations and a Streamlit interface. The repository also contains a model-development notebook and evaluation material.
 
 ⚠️ **Educational / portfolio project only.** This is not a medical device and has not been validated for clinical use. Always consult a radiologist or physician for real diagnoses.
